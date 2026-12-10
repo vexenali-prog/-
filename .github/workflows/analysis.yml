@@ -1,92 +1,94 @@
-# Ежедневный технический анализ -> Telegram.
-# Ничего не коммитит в репозиторий и не трогает бота: только читает свечи OKX
-# и шлёт сводку тем же ботом (секреты TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID).
-name: Daily technical analysis
+# Сканер кандидатов на рост -> Telegram (ежедневно).
+# Ничего не коммитит в репозиторий и не трогает бота: только читает рыночные данные
+# и шлёт сводку тем же ботом. Секреты TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID уже есть у бота,
+# COINGECKO_API_KEY - необязательный бесплатный ключ (без него тоже работает).
+name: Crypto scanner
 
 on:
   schedule:
-    - cron: "5 6 * * *"   # каждый день в 06:05 UTC (09:05 по Москве)
-  workflow_dispatch:       # ручной запуск: Actions -> Daily technical analysis -> Run workflow
+    - cron: "10 6 * * *"   # каждый день в 06:10 UTC (09:10 по Москве)
+  workflow_dispatch:       # ручной запуск: Actions -> Crypto scanner -> Run workflow
 
 permissions: {}
 
 jobs:
-  analysis:
+  scanner:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - name: Analysis to Telegram
+      - name: Scanner to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          COINGECKO_API_KEY: ${{ secrets.COINGECKO_API_KEY }}
         run: |
           python3 - <<'PYEOF'
           #!/usr/bin/env python3
           # -*- coding: utf-8 -*-
           """
-          Ежедневный технический анализ для Paper Trading Bot.
+          Сканер кандидатов на рост (горизонт - дни и недели) -> Telegram.
 
-          Берёт дневные свечи OKX по инструментам бота, считает классические индикаторы
-          (SMA 20/50/200, RSI(14), MACD, полосы Боллинджера, объём, моментум 7д/30д),
-          складывает их в «оценку сигнала» 0-100 и присылает сводку в Telegram.
+          Каждый день берёт ~100 крупнейших монет (CoinGecko), оставляет те, что торгуются
+          на OKX, качает дневные свечи и ищет монеты, у которых одновременно: рост за 1-4
+          недели сильнее, чем у большинства; цена выше средних за 20 и 50 дней; нет
+          перегрева. Растущий объём входит в оценку. Присылает сводку и проверку этих же
+          правил на истории (раз в неделю, после комиссий).
 
-          Только стандартная библиотека. Ничего не пишет в репозиторий и не трогает
-          state/paper_state.json, так что на торговлю бота не влияет.
-          Секреты те же, что у бота: TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID. Без них
-          отчёт просто печатается в лог.
-
-          ВАЖНО: оценка сигнала - не прогноз и не торговый сигнал. Это взвешенный счёт
-          классических индикаторов, и в отличие от стратегии бота он не проходил бэктест.
+          Правила заданы заранее по исследованиям (лучше всего держатся моментум и тренд)
+          и под историю не подгонялись. Это рейтинг по правилам, а не шанс роста и не
+          совет. Только стандартная библиотека; в репозиторий ничего не пишет.
+          Секреты: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID; необязательно COINGECKO_API_KEY.
           """
           import html
           import json
+          import math
           import os
-          import re
           import sys
           import time
           import urllib.error
           import urllib.parse
           import urllib.request
-          from collections import namedtuple
           from datetime import datetime, timezone
 
-          # ---------------------------------------------------------------- НАСТРОЙКИ
-          # (подпись, инструмент на OKX). Список взят из README бота - поменяй под себя.
-          COINS = [
-              ("BTC", "BTC-USDT"), ("ETH", "ETH-USDT"), ("SOL", "SOL-USDT"),
-              ("XRP", "XRP-USDT"), ("DOGE", "DOGE-USDT"), ("TRX", "TRX-USDT"),
-              ("SUI", "SUI-USDT"), ("ARB", "ARB-USDT"), ("XLM", "XLM-USDT"),
-              ("XAUT", "XAUT-USDT"),
-          ]
-          OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
-          CANDLES_LIMIT = 300        # максимум за один запрос; хватает на SMA200
-          MIN_CANDLES = 60           # меньше - анализировать нечего
-          PAUSE_SEC = 0.4            # пауза между запросами к OKX
-          TELEGRAM_LIMIT = 4000      # лимит Telegram - 4096 символов на сообщение
-          USER_AGENT = "paper-trading-bot-analysis/1.0"
+          # ------------------------------------------------------------------ НАСТРОЙКИ
+          UNIVERSE_SIZE = 100              # сколько монет смотрим
+          HISTORY_PAGES = 3                # по 300 дней истории на монету
+          MIN_HISTORY = 61                 # минимум свечей на монету
+          MIN_DAILY_VOLUME = 1_000_000.0   # средний дневной объём, USDT: отсев неликвидных
+          MAX_PICKS = 5                    # сколько кандидатов показывать
+          MIN_MOMENTUM = 0.60              # рост сильнее, чем у 60% монет
+          COST = 0.004                     # комиссии и проскальзывание на круг, 0.4%
+          HOLD_DAYS = 7                    # проверка на истории: держим неделю
+          PAUSE_SEC = 0.15                 # пауза между запросами к OKX
+          TELEGRAM_LIMIT = 4000
+          USER_AGENT = "crypto-scanner/1.0"
+          OKX = "https://www.okx.com"
+          COINGECKO_URL = "https://api.coingecko.com/api/v3/coins/markets"
+          DAY_MS = 86_400_000
+          DENY_ID_PARTS = ("wrapped", "staked", "bridged", "-peg-", "heloc", "tokenized",
+                           "treasury", "tether-gold", "pax-gold", "restaked")
 
 
-          # ---------------------------------------------------------------- СЕТЬ
+          # ------------------------------------------------------------------ СЕТЬ
           def scrub(text, *secrets):
-              """Прячет секреты в тексте, чтобы они не попали в лог."""
               for secret in secrets:
                   if secret:
                       text = text.replace(secret, "***")
               return text
 
 
-          def http_json(url, payload=None, retries=3, timeout=20):
-              """GET (или POST, если есть payload) с JSON-ответом. Повторяет запрос
-              при сетевых сбоях, ответе 429 и ошибках сервера 5xx."""
-              headers = {"User-Agent": USER_AGENT}
+          def http_json(url, payload=None, headers=None, retries=3, backoff=2.0, timeout=25):
+              """GET (или POST, если есть payload). Повторяет при сетевых сбоях, 429 и 5xx."""
+              hdrs = {"User-Agent": USER_AGENT}
+              hdrs.update(headers or {})
               data = None
               if payload is not None:
                   data = json.dumps(payload).encode("utf-8")
-                  headers["Content-Type"] = "application/json"
+                  hdrs["Content-Type"] = "application/json"
               last_error = "нет ответа"
               for attempt in range(1, retries + 1):
                   try:
-                      request = urllib.request.Request(url, data=data, headers=headers)
+                      request = urllib.request.Request(url, data=data, headers=hdrs)
                       with urllib.request.urlopen(request, timeout=timeout) as response:
                           return json.loads(response.read().decode("utf-8"))
                   except urllib.error.HTTPError as exc:
@@ -98,19 +100,88 @@ jobs:
                       last_error = f"HTTP {exc.code} {body}".strip()
                       if exc.code != 429 and exc.code < 500:
                           raise RuntimeError(last_error)
-                  except (OSError, ValueError) as exc:      # сеть, таймаут, битый JSON
+                  except (OSError, ValueError) as exc:
                       last_error = f"{type(exc).__name__}: {exc}"
                   if attempt < retries:
-                      time.sleep(2 * attempt)
+                      time.sleep(backoff * attempt)
               raise RuntimeError(last_error)
 
 
+          def okx_get(path, params, retries=3):
+              url = f"{OKX}{path}?{urllib.parse.urlencode(params)}"
+              for attempt in range(1, retries + 1):
+                  payload = http_json(url)
+                  code = str(payload.get("code"))
+                  if code == "50011" and attempt < retries:       # слишком частые запросы
+                      time.sleep(2 * attempt)
+                      continue
+                  if code != "0":
+                      raise RuntimeError(f"OKX {code}: {payload.get('msg')}")
+                  return payload.get("data") or []
+              raise RuntimeError("OKX: слишком частые запросы")
+
+
+          # ------------------------------------------------------------------ МОНЕТЫ
+          def looks_stable(symbol):
+              s = symbol.upper()
+              return "USD" in s or s in {"DAI", "EURC", "EURT"}
+
+
+          def excluded(coin):
+              """Стейблкоины, обёрнутые и токенизированные активы - искать в них рост бессмысленно."""
+              cid = (coin.get("id") or "").lower()
+              if any(part in cid for part in DENY_ID_PARTS) or looks_stable(coin.get("symbol") or ""):
+                  return True
+              price, chg7 = coin.get("current_price"), coin.get("price_change_percentage_7d_in_currency")
+              return bool(price and chg7 is not None and 0.97 <= price <= 1.03 and abs(chg7) < 0.5)
+
+
+          def get_universe(cg_key):
+              """100 крупнейших по капитализации монет, которые торгуются на OKX.
+              Если CoinGecko недоступен - 100 самых торгуемых монет OKX."""
+              live = {d["instId"] for d in okx_get("/api/v5/public/instruments", {"instType": "SPOT"})
+                      if d.get("quoteCcy") == "USDT" and d.get("state") == "live"}
+              try:
+                  query = urllib.parse.urlencode({
+                      "vs_currency": "usd", "order": "market_cap_desc", "per_page": 200, "page": 1,
+                      "sparkline": "false", "price_change_percentage": "7d"})
+                  headers = {"accept": "application/json"}
+                  if cg_key:
+                      headers["x-cg-demo-api-key"] = cg_key
+                  coins = http_json(f"{COINGECKO_URL}?{query}", headers=headers, retries=4, backoff=15.0)
+                  universe, seen = [], set()
+                  for coin in coins:
+                      symbol = (coin.get("symbol") or "").upper()
+                      inst = f"{symbol}-USDT"
+                      if not symbol or symbol in seen or excluded(coin) or inst not in live:
+                          continue
+                      seen.add(symbol)
+                      universe.append({"symbol": symbol, "name": coin.get("name") or symbol, "inst": inst})
+                      if len(universe) >= UNIVERSE_SIZE:
+                          break
+                  if len(universe) < 30:
+                      raise RuntimeError(f"подошло только {len(universe)} монет")
+                  return universe, "cap"
+              except Exception as exc:
+                  print(f"CoinGecko недоступен ({scrub(str(exc), cg_key)}) - беру самые торгуемые монеты OKX")
+              rows = []
+              for t in okx_get("/api/v5/market/tickers", {"instType": "SPOT"}):
+                  inst = t.get("instId", "")
+                  if inst.endswith("-USDT") and not looks_stable(inst[:-5]):
+                      try:
+                          rows.append((float(t.get("volCcy24h") or 0), inst[:-5], inst))
+                      except ValueError:
+                          continue
+              rows.sort(reverse=True)
+              return [{"symbol": s, "name": s, "inst": i} for _, s, i in rows[:UNIVERSE_SIZE]], "volume"
+
+
           def parse_candles(rows):
-              """Строки OKX (от новых к старым) -> [(ts_ms, close, volume)] от старых к
-              новым, только закрытые свечи. Объём берём в USDT (поле volCcy)."""
+              """Строки OKX (от новых к старым) -> [(ts_ms, close, volume_usdt)] от старых к новым.
+              Только закрытые свечи; без дублей."""
               day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
               day_start_ms = int(day_start.timestamp() * 1000)
-              out = []
+              out = {}
               for row in rows:
                   try:
                       ts, close = int(row[0]), float(row[4])
@@ -120,264 +191,312 @@ jobs:
                       volume = float(row[6]) if len(row) > 6 and row[6] not in ("", None) else float(row[5])
                   except (ValueError, TypeError, IndexError):
                       continue
-                  out.append((ts, close, volume))
-              out.sort()
-              return out
+                  out[ts] = (ts, close, volume)
+              return [out[k] for k in sorted(out)]
 
 
-          def fetch_daily(inst_id):
-              """Закрытые дневные свечи по UTC. Если OKX не знает бар 1Dutc, пробуем 1D
-              (день по гонконгскому времени) - для анализа разница несущественна."""
+          def detect_bar():
+              """Дневной бар по UTC (1Dutc); если OKX его не знает - 1D."""
               last_error = None
               for bar in ("1Dutc", "1D"):
-                  query = urllib.parse.urlencode({"instId": inst_id, "bar": bar, "limit": CANDLES_LIMIT})
-                  payload = http_json(f"{OKX_CANDLES_URL}?{query}")
-                  if str(payload.get("code")) == "0":
-                      return parse_candles(payload.get("data") or [])
-                  last_error = payload.get("msg") or payload.get("code")
-                  if str(payload.get("code")) == "51001":      # такого инструмента нет
+                  try:
+                      okx_get("/api/v5/market/candles", {"instId": "BTC-USDT", "bar": bar, "limit": 5})
+                      return bar
+                  except RuntimeError as exc:
+                      last_error = exc
+              raise last_error
+
+
+          def fetch_history(inst, bar):
+              rows, after = [], None
+              for _ in range(HISTORY_PAGES):
+                  params = {"instId": inst, "bar": bar, "limit": 300}
+                  if after:
+                      params["after"] = after
+                  page = okx_get("/api/v5/market/candles", params)
+                  if not page:
                       break
-              raise RuntimeError(f"OKX: {last_error}")
+                  rows.extend(page)
+                  after = page[-1][0]
+                  if len(page) < 300:
+                      break
+                  time.sleep(PAUSE_SEC)
+              return parse_candles(rows)
 
 
-          # ---------------------------------------------------------------- ИНДИКАТОРЫ
-          def sma_last(values, n):
-              return sum(values[-n:]) / n if len(values) >= n else None
-
-
-          def ema_series(values, span):
-              """EMA как у TradingView/pandas (adjust=False): старт с первого значения."""
-              alpha = 2.0 / (span + 1)
-              out, prev = [], None
-              for x in values:
-                  prev = x if prev is None else alpha * x + (1 - alpha) * prev
-                  out.append(prev)
+          # ------------------------------------------------------------------ ПРИЗНАКИ
+          def rolling_mean(values, n):
+              out, total = [None] * len(values), 0.0
+              for i, x in enumerate(values):
+                  total += x
+                  if i >= n:
+                      total -= values[i - n]
+                  if i >= n - 1:
+                      out[i] = total / n
               return out
 
 
-          def rsi_last(closes, period=14):
-              """RSI по Уайлдеру: первое среднее - простое за period дней, дальше сглаживание."""
-              if len(closes) <= period:
-                  return None
-              gains, losses = [], []
-              for prev, cur in zip(closes, closes[1:]):
-                  change = cur - prev
-                  gains.append(change if change > 0 else 0.0)
-                  losses.append(-change if change < 0 else 0.0)
-              avg_gain = sum(gains[:period]) / period
-              avg_loss = sum(losses[:period]) / period
-              for gain, loss in zip(gains[period:], losses[period:]):
-                  avg_gain = (avg_gain * (period - 1) + gain) / period
-                  avg_loss = (avg_loss * (period - 1) + loss) / period
+          def _rsi(avg_gain, avg_loss):
               if avg_loss == 0:
                   return 50.0 if avg_gain == 0 else 100.0
               return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
 
 
-          def macd_last(closes, fast=12, slow=26, signal=9):
-              ema_fast, ema_slow = ema_series(closes, fast), ema_series(closes, slow)
-              macd_line = [a - b for a, b in zip(ema_fast, ema_slow)]
-              signal_line = ema_series(macd_line, signal)
-              return macd_line[-1], signal_line[-1], macd_line[-1] - signal_line[-1]
+          def rsi_series(closes, period=14):
+              """RSI по Уайлдеру (как на TradingView)."""
+              n, out = len(closes), [None] * len(closes)
+              if n <= period:
+                  return out
+              gain = loss = 0.0
+              for i in range(1, period + 1):
+                  change = closes[i] - closes[i - 1]
+                  gain += max(change, 0.0)
+                  loss += max(-change, 0.0)
+              gain, loss = gain / period, loss / period
+              out[period] = _rsi(gain, loss)
+              for i in range(period + 1, n):
+                  change = closes[i] - closes[i - 1]
+                  gain = (gain * (period - 1) + max(change, 0.0)) / period
+                  loss = (loss * (period - 1) + max(-change, 0.0)) / period
+                  out[i] = _rsi(gain, loss)
+              return out
 
 
-          def bollinger_last(closes, n=20, k=2.0):
-              """(нижняя, средняя, верхняя); σ популяционная, как на TradingView."""
-              if len(closes) < n:
-                  return None, None, None
-              window = closes[-n:]
-              mid = sum(window) / n
-              sd = (sum((x - mid) ** 2 for x in window) / n) ** 0.5
-              return mid - k * sd, mid, mid + k * sd
-
-
-          def pct_change(values, n):
-              return (values[-1] / values[-1 - n] - 1.0) * 100.0 if len(values) > n else None
-
-
-          def compute_metrics(candles):
+          def build_features(candles):
+              """Признаки на каждый день (только по данным до этого дня - без подглядывания в будущее).
+              Возвращает ({день: признаки}, {день: цена закрытия})."""
               closes = [c[1] for c in candles]
-              volumes = [c[2] for c in candles]
-              macd, macd_signal, macd_hist = macd_last(closes)
-              bb_lower, bb_mid, bb_upper = bollinger_last(closes)
-              return {
-                  "date": datetime.fromtimestamp(candles[-1][0] / 1000, timezone.utc).date(),
-                  "price": closes[-1],
-                  "sma20": sma_last(closes, 20), "sma50": sma_last(closes, 50),
-                  "sma200": sma_last(closes, 200),
-                  "rsi": rsi_last(closes),
-                  "macd": macd, "macd_signal": macd_signal, "macd_hist": macd_hist,
-                  "bb_lower": bb_lower, "bb_mid": bb_mid, "bb_upper": bb_upper,
-                  "volume": volumes[-1], "volume_sma20": sma_last(volumes, 20),
-                  "pct_24h": pct_change(closes, 1), "pct_7d": pct_change(closes, 7),
-                  "pct_30d": pct_change(closes, 30),
-              }
+              vols = [c[2] for c in candles]
+              days = [c[0] // DAY_MS for c in candles]
+              n = len(closes)
+              sma20, sma50, sma200 = (rolling_mean(closes, k) for k in (20, 50, 200))
+              vol7, vol30 = rolling_mean(vols, 7), rolling_mean(vols, 30)
+              rsi = rsi_series(closes)
+              rets = [0.0] + [closes[i] / closes[i - 1] - 1.0 for i in range(1, n)]
+              feats = {}
+              for i in range(MIN_HISTORY - 1, n):
+                  window = rets[i - 19:i + 1]
+                  mean_r = sum(window) / 20
+                  feats[days[i]] = {
+                      "close": closes[i],
+                      "ret7": closes[i] / closes[i - 7] - 1.0,
+                      "ret14": closes[i] / closes[i - 14] - 1.0,
+                      "ret28": closes[i] / closes[i - 28] - 1.0,
+                      "sma20": sma20[i], "sma50": sma50[i], "sma200": sma200[i],
+                      "rsi": rsi[i],
+                      "volratio": vol7[i] / vol30[i] if vol30[i] > 0 else 1.0,
+                      "avgvol30": vol30[i],
+                      "std20": math.sqrt(sum((x - mean_r) ** 2 for x in window) / 20),
+                  }
+              return feats, {days[i]: closes[i] for i in range(n)}
 
 
-          # ---------------------------------------------------------------- СИГНАЛЫ
-          Signal = namedtuple("Signal", "tag verdict weight reason")
+          # ------------------------------------------------------------------ ОТБОР
+          def percentile_ranks(values):
+              items = sorted(values.items(), key=lambda kv: kv[1])
+              n = len(items)
+              return {k: (i / (n - 1) if n > 1 else 0.5) for i, (k, _) in enumerate(items)}
 
 
-          def evaluate_signals(m):
-              """Вердикт каждого индикатора (bullish / bearish / neutral), вес и пояснение."""
-              sig = []
-              price = m["price"]
-
-              if m["sma50"] is not None and m["sma200"] is not None:
-                  if price > m["sma50"] > m["sma200"]:
-                      sig.append(Signal("тренд", "bullish", 1.5,
-                          "Цена выше SMA50, а SMA50 выше SMA200 - восходящая структура."))
-                  elif price < m["sma50"] < m["sma200"]:
-                      sig.append(Signal("тренд", "bearish", 1.5,
-                          "Цена ниже SMA50, а SMA50 ниже SMA200 - нисходящая структура."))
-                  else:
-                      sig.append(Signal("тренд", "neutral", 1.0,
-                          "Скользящие средние разнонаправлены - чёткого тренда нет."))
-
-              if m["sma20"] is not None:
-                  if price > m["sma20"]:
-                      sig.append(Signal("SMA20", "bullish", 0.7,
-                          "Цена выше 20-дневной средней - краткосрочный импульс вверх."))
-                  else:
-                      sig.append(Signal("SMA20", "bearish", 0.7,
-                          "Цена ниже 20-дневной средней - краткосрочный импульс вниз."))
-
-              rsi = m["rsi"]
-              if rsi is not None:
-                  tag = f"RSI {rsi:.0f}"
-                  if rsi >= 70:
-                      sig.append(Signal(tag, "bearish", 1.0,
-                          f"RSI {rsi:.0f}: перекупленность (>70), выше риск коррекции."))
-                  elif rsi <= 30:
-                      sig.append(Signal(tag, "bullish", 1.0,
-                          f"RSI {rsi:.0f}: перепроданность (<30), возможен отскок."))
-                  elif rsi > 50:
-                      sig.append(Signal(tag, "bullish", 0.4,
-                          f"RSI {rsi:.0f}: выше 50, покупатели пока сильнее."))
-                  else:
-                      sig.append(Signal(tag, "bearish", 0.4,
-                          f"RSI {rsi:.0f}: ниже 50, продавцы пока сильнее."))
-
-              if m["macd"] is not None:
-                  if m["macd"] > m["macd_signal"] and m["macd_hist"] > 0:
-                      sig.append(Signal("MACD", "bullish", 1.2,
-                          "MACD выше сигнальной линии, гистограмма положительна."))
-                  elif m["macd"] < m["macd_signal"] and m["macd_hist"] < 0:
-                      sig.append(Signal("MACD", "bearish", 1.2,
-                          "MACD ниже сигнальной линии, гистограмма отрицательна."))
-                  else:
-                      sig.append(Signal("MACD", "neutral", 0.6,
-                          "MACD у пересечения с сигнальной линией - сигнал смешанный."))
-
-              if m["bb_upper"] is not None and m["bb_upper"] - m["bb_lower"] > 0:
-                  position = (price - m["bb_lower"]) / (m["bb_upper"] - m["bb_lower"])
-                  if position >= 0.95:
-                      sig.append(Signal("Боллинджер", "bearish", 0.8,
-                          "Цена у верхней полосы Боллинджера - возможен откат к средней."))
-                  elif position <= 0.05:
-                      sig.append(Signal("Боллинджер", "bullish", 0.8,
-                          "Цена у нижней полосы Боллинджера - возможен отскок к средней."))
-                  else:
-                      sig.append(Signal("Боллинджер", "neutral", 0.4,
-                          "Цена внутри полос Боллинджера, крайних значений нет."))
-
-              if m["volume_sma20"] and m["pct_24h"] is not None:
-                  ratio = m["volume"] / m["volume_sma20"]
-                  if ratio > 1.2 and m["pct_24h"] > 0:
-                      sig.append(Signal("объём", "bullish", 0.9,
-                          f"Объём в {ratio:.1f} раза выше среднего при росте цены."))
-                  elif ratio > 1.2 and m["pct_24h"] < 0:
-                      sig.append(Signal("объём", "bearish", 0.9,
-                          f"Объём в {ratio:.1f} раза выше среднего при падении цены."))
-                  else:
-                      sig.append(Signal("объём", "neutral", 0.3,
-                          "Объём близок к среднему - подтверждения движения нет."))
-
-              p7, p30 = m["pct_7d"], m["pct_30d"]
-              if p7 is not None and p30 is not None:
-                  if p7 > 0 and p30 > 0:
-                      sig.append(Signal("моментум", "bullish", 0.8,
-                          f"Рост и за 7 дней ({p7:+.1f}%), и за 30 дней ({p30:+.1f}%)."))
-                  elif p7 < 0 and p30 < 0:
-                      sig.append(Signal("моментум", "bearish", 0.8,
-                          f"Падение и за 7 дней ({p7:+.1f}%), и за 30 дней ({p30:+.1f}%)."))
-                  else:
-                      sig.append(Signal("моментум", "neutral", 0.4,
-                          f"7д ({p7:+.1f}%) и 30д ({p30:+.1f}%) разнонаправлены."))
-              return sig
+          def evaluate_universe(feats):
+              """feats: {монета: признаки на одну дату}. Считает рейтинг каждой монеты и
+              список причин, по которым она не проходит в кандидаты."""
+              elig = {c: f for c, f in feats.items() if f["avgvol30"] >= MIN_DAILY_VOLUME}
+              if len(elig) < 10:
+                  return None
+              p7 = percentile_ranks({c: f["ret7"] for c, f in elig.items()})
+              p14 = percentile_ranks({c: f["ret14"] for c, f in elig.items()})
+              p28 = percentile_ranks({c: f["ret28"] for c, f in elig.items()})
+              rows = []
+              for c, f in elig.items():
+                  mom = (p7[c] + p14[c] + p28[c]) / 3
+                  trend = 1.0 if f["close"] > f["sma20"] > f["sma50"] else (0.5 if f["close"] > f["sma50"] else 0.0)
+                  volpart = min(max(f["volratio"] - 1.0, 0.0), 1.0)
+                  score = 100.0 * (0.5 * mom + 0.3 * trend + 0.2 * volpart)
+                  hot = f["rsi"] > 75 or f["ret7"] > 0.40 or f["close"] / f["sma20"] > 1.30
+                  fails = []
+                  if trend < 1.0:
+                      fails.append("цена не выше средних за 20 и 50 дней")
+                  if f["ret28"] <= 0:
+                      fails.append("за 4 недели нет роста")
+                  if mom < MIN_MOMENTUM:
+                      fails.append("рост слабее, чем у большинства монет")
+                  if hot:
+                      fails.append("уже перегрета")
+                  rows.append({"coin": c, "score": score, "mom": mom, "f": f, "fails": fails})
+              breadth = sum(1 for r in rows if r["f"]["close"] > r["f"]["sma50"]) / len(rows)
+              return {"rows": rows, "n": len(rows), "breadth": breadth}
 
 
-          def aggregate_score(signals):
-              """Взвешенный счёт 0-100: 50 - нейтрально, к 100 - бычий перекос, к 0 - медвежий.
-              Это НЕ вероятность, а нормированный подсчёт голосов индикаторов."""
-              bull = sum(s.weight for s in signals if s.verdict == "bullish")
-              bear = sum(s.weight for s in signals if s.verdict == "bearish")
-              total = sum(s.weight for s in signals)
-              score = 50.0 if total == 0 else 50.0 + 50.0 * (bull - bear) / total
-              return max(0.0, min(100.0, score))
+          def select_candidates(ev):
+              picks = [r for r in ev["rows"] if not r["fails"]]
+              picks.sort(key=lambda r: -r["score"])
+              return picks[:MAX_PICKS]
 
 
-          # (нижняя граница, эмодзи, подпись)
-          BANDS = [
-              (70, "🟢", "выраженный бычий перекос"),
-              (55, "🟢", "слабый бычий перекос"),
-              (45, "🟡", "нейтрально"),
-              (30, "🔴", "слабый медвежий перекос"),
-              (-1, "🔴", "выраженный медвежий перекос"),
-          ]
+          def market_state(ev, btc):
+              above = (btc["close"] > btc["sma50"]) if btc else None
+              if btc and not above and ev["breadth"] < 0.30:
+                  return "down", above
+              if btc and above and ev["breadth"] >= 0.55:
+                  return "up", above
+              return "flat", above
 
 
-          def band_for(score):
-              """Границы как в aggregate_score исходного скрипта: >=70, >=55, >45, >30."""
-              if score >= 70:
-                  return BANDS[0]
-              if score >= 55:
-                  return BANDS[1]
-              if score > 45:
-                  return BANDS[2]
-              if score > 30:
-                  return BANDS[3]
-              return BANDS[4]
+          # ------------------------------------------------------------------ ПРОВЕРКА НА ИСТОРИИ
+          def mean(xs):
+              return sum(xs) / len(xs)
 
 
-          def analyze(label, candles):
-              metrics = compute_metrics(candles)
-              signals = evaluate_signals(metrics)
-              score = aggregate_score(signals)
-              return {"label": label, "metrics": metrics, "signals": signals, "score": score}
+          def backtest_weeks(all_feats, all_closes):
+              """Раз в неделю выбираем кандидатов по тем же правилам, что и сегодня (только по
+              данным до этого дня), держим неделю. Возвращает строки по неделям."""
+              days = sorted({d for f in all_feats.values() for d in f})
+              if not days:
+                  return [], 0, 0
+              first, last = days[0], days[-1]
+              rows, d = [], first
+              while d + HOLD_DAYS <= last:
+                  feats_at = {c: f[d] for c, f in all_feats.items() if d in f}
+                  ev = evaluate_universe(feats_at)
+                  if ev:
+                      fwd = {}
+                      for c, f in feats_at.items():
+                          later = all_closes[c].get(d + HOLD_DAYS)
+                          if later:
+                              fwd[c] = later / f["close"] - 1.0
+                      uni = [fwd[r["coin"]] for r in ev["rows"] if r["coin"] in fwd]
+                      if uni:
+                          picks = {r["coin"]: fwd[r["coin"]] - COST
+                                   for r in select_candidates(ev) if r["coin"] in fwd}
+                          rows.append({"day": d, "uni": mean(uni), "picks": picks})
+                  d += HOLD_DAYS
+              return rows, first, last
 
 
-          # ---------------------------------------------------------------- ОТЧЁТ
-          ARROW = {"bullish": "▲", "bearish": "▼", "neutral": "•"}
+          def run_backtest(all_feats, all_closes):
+              """Сводка проверки на истории: среднее по неделям против среднего по всем монетам."""
+              rows, first, last = backtest_weeks(all_feats, all_closes)
+              if not rows:
+                  return None
+              weeks_with = [r for r in rows if r["picks"]]
+              out = {"weeks": len(rows), "weeks_picks": len(weeks_with), "months": (last - first) / 30.4}
+              if not weeks_with:
+                  return out
+              port = [mean(list(r["picks"].values())) for r in weeks_with]
+              uni = [r["uni"] for r in weeks_with]
+              excess = [p - u for p, u in zip(port, uni)]
+              every = [x for r in weeks_with for x in r["picks"].values()]
+              half = len(excess) // 2
+              out.update(avg_port=mean(port), avg_uni=mean(uni), avg_ex=mean(excess), n_picks=len(every),
+                         hit=sum(1 for x in every if x > 0) / len(every),
+                         ex1=mean(excess[:half]) if half else None,
+                         ex2=mean(excess[half:]) if len(excess) - half else None, t=0.0)
+              if len(excess) >= 2:
+                  sd = math.sqrt(sum((e - mean(excess)) ** 2 for e in excess) / (len(excess) - 1))
+                  out["t"] = mean(excess) / (sd / math.sqrt(len(excess))) if sd > 0 else 0.0
+              return out
 
 
-          def format_messages(results, errors):
-              """Список сообщений для Telegram (HTML), каждое не длиннее TELEGRAM_LIMIT."""
-              lines = []
-              if results:
-                  last_date = max(r["metrics"]["date"] for r in results)
-                  lines.append("📊 <b>Технический анализ</b>")
-                  lines.append(f"Закрытые дневные свечи OKX, последняя - {last_date:%d.%m.%Y} (UTC)")
-                  lines.append("")
-                  for r in sorted(results, key=lambda r: (-r["score"], r["label"])):
-                      shown = round(r["score"])          # подпись считаем по показанному числу
-                      _, emoji, caption = band_for(shown)
-                      lines.append(f"{emoji} <b>{html.escape(r['label'], quote=False)}</b> · {shown}/100 · {caption}")
-                      tags = [f"{ARROW[s.verdict]} {html.escape(s.tag, quote=False)}"
-                              for s in r["signals"] if s.verdict != "neutral"]
-                      lines.append("    " + ("  ".join(tags) if tags else "явных сигналов нет"))
-                  lines.append("")
-                  lines.append("<i>▲ - в пользу роста, ▼ - в пользу падения. Оценка 0-100 (50 = нейтрально) - "
-                               "взвешенный счёт классических индикаторов.</i>")
-                  lines.append("<i>Это не прогноз и не торговый сигнал: в отличие от стратегии бота, "
-                               "оценка не проходила бэктест.</i>")
-              if errors:
-                  if lines:
-                      lines.append("")
-                  lines.append("⚠️ <b>Не удалось получить данные:</b>")
-                  for label, error in errors:
-                      lines.append(f"{html.escape(label, quote=False)}: {html.escape(error, quote=False)}")
+          def verdict(bt):
+              if bt["weeks_picks"] < 12:
+                  return "данных мало, выводов делать рано"
+              halves_ok = bt["ex1"] is not None and bt["ex2"] is not None and bt["ex1"] > 0 and bt["ex2"] > 0
+              if bt["avg_ex"] > 0 and halves_ok and bt["t"] >= 2:
+                  return "преимущество над рынком заметное, но это история, а не гарантия"
+              if bt["avg_ex"] > 0:
+                  return "небольшое преимущество, но оно не доказано и может быть случайностью"
+              return "явного преимущества над рынком не видно"
 
+
+          # ------------------------------------------------------------------ ОТЧЁТ
+          def esc(text):
+              return html.escape(str(text), quote=False)
+
+
+          def fmt_price(x):
+              if x >= 1000:
+                  return f"{x:,.0f}".replace(",", " ")
+              if x >= 1:
+                  return f"{x:,.2f}".replace(",", " ")
+              if x >= 0.01:
+                  return f"{x:.4f}"
+              return f"{x:.6g}"
+
+
+          def pct(x, digits=0):
+              return f"{x * 100:+.{digits}f}%"
+
+
+          def card(rank, row, info):
+              f = row["f"]
+              volume = (f"объём торгов вырос в {f['volratio']:.1f} раза" if f["volratio"] >= 1.2
+                        else "объём торгов на обычном уровне")
+              return "\n".join([
+                  f"<b>{rank}. {esc(info['symbol'])}</b> · {esc(info['name'])} · сила сигнала {round(row['score'])}/100",
+                  f"📈 {pct(f['ret7'])} за неделю, {pct(f['ret28'], 0)} за 4 недели; по росту лучше "
+                  f"{round(row['mom'] * 100)}% монет",
+                  "〰️ цена выше средних за 20 и 50 дней",
+                  f"📊 {volume}",
+                  f"⚠️ в день обычно ±{f['std20'] * 100:.1f}%; идея отменяется, если цена закроется ниже "
+                  f"${fmt_price(f['sma20'])} ({pct(f['sma20'] / f['close'] - 1)})",
+              ])
+
+
+          def build_messages(ctx):
+              """Возвращает ([тексты], кнопки для первого сообщения)."""
+              ev, info = ctx["ev"], ctx["info"]
+              date = datetime.fromtimestamp(ctx["last_day"] * DAY_MS / 1000, timezone.utc)
+              source = ("крупнейших по капитализации монет, торгуемых на OKX" if ctx["source"] == "cap"
+                        else "самых торгуемых монет OKX (рейтинг по капитализации сейчас недоступен)")
+              state_ru = {"down": "падает", "up": "растёт", "flat": "без чёткого направления"}[ctx["state"]]
+              lines = [f"🔎 <b>Сканер кандидатов</b> · {date:%d.%m.%Y}",
+                       f"Смотрю {ev['n']} {source}. Горизонт: дни–недели.",
+                       f"Рынок: <b>{state_ru}</b> · выше средней за 50 дней {ev['breadth'] * 100:.0f}% монет"
+                       + ("" if ctx["btc_above"] is None
+                          else f" · BTC {'выше' if ctx['btc_above'] else 'ниже'} средней за 50 дней"), ""]
+              picks = ctx["picks"]
+              if picks:
+                  lines.append(f"<b>Кандидаты на рост ({len(picks)})</b>")
+                  for rank, row in enumerate(picks, 1):
+                      lines += ["", card(rank, row, info[row["coin"]])]
+              else:
+                  tail = " В падающем рынке так бывает неделями." if ctx["state"] == "down" else ""
+                  lines.append("Сегодня кандидатов нет: ни одна монета не выполняет все условия сразу "
+                               "(тренд вверх, рост за 4 недели сильнее большинства, без перегрева)." + tail)
+                  near = sorted((r for r in ev["rows"] if r["fails"]), key=lambda r: (len(r["fails"]), -r["score"]))[:3]
+                  if near:
+                      lines += ["", "Ближе всех к условиям:"]
+                      lines += [f"• {esc(r['coin'])}: {esc(r['fails'][0])}" for r in near]
+              if ctx["errors"]:
+                  shown = ", ".join(esc(s) for s in ctx["errors"][:6])
+                  more = f" и ещё {len(ctx['errors']) - 6}" if len(ctx["errors"]) > 6 else ""
+                  lines += ["", f"⚠️ Не удалось загрузить: {shown}{more}"]
+              lines += ["", "<i>Сила сигнала - рейтинг по правилам, а не шанс роста. Это не совет и не гарантия.</i>"]
+              messages = chunk(lines)
+
+              bt = ctx["bt"]
+              if bt and bt.get("weeks_picks"):
+                  extra = ""
+                  if bt["ex1"] is not None and bt["ex2"] is not None:
+                      extra = f"\nК рынку: 1-я половина периода {pct(bt['ex1'], 1)}, 2-я {pct(bt['ex2'], 1)} за неделю."
+                  messages += chunk([
+                      f"📊 <b>Проверка этих правил на истории</b> (~{bt['months']:.0f} мес., раз в неделю, после комиссий)",
+                      f"Кандидаты находились в {bt['weeks_picks']} из {bt['weeks']} недель. В среднем за неделю "
+                      f"{pct(bt['avg_port'], 1)} против {pct(bt['avg_uni'], 1)} у всех монет; рост в "
+                      f"{bt['hit'] * 100:.0f}% случаев (всего {bt['n_picks']}).{extra}",
+                      f"Вывод: {verdict(bt)}.",
+                      "<i>Монеты - нынешний топ, поэтому история приукрашена.</i>"])
+              elif bt:
+                  messages += chunk(["📊 <b>Проверка на истории</b>",
+                                     "Кандидаты на истории почти не появлялись - проверять пока нечего."])
+              buttons = [{"text": f"📈 {info[r['coin']]['symbol']}",
+                          "url": "https://www.tradingview.com/chart/?symbol=OKX:" + info[r["coin"]]["inst"].replace("-", "")}
+                         for r in picks]
+              return messages, buttons
+
+
+          def chunk(lines):
               messages, current = [], ""
               for line in lines:
                   if current and len(current) + len(line) + 1 > TELEGRAM_LIMIT:
@@ -389,31 +508,28 @@ jobs:
               return messages
 
 
-          def format_details(results):
-              """Полное обоснование по каждой монете - для лога Actions."""
-              out = []
-              for r in sorted(results, key=lambda r: (-r["score"], r["label"])):
-                  shown = round(r["score"])
-                  _, _, caption = band_for(shown)
-                  out.append(f"=== {r['label']}: {shown}/100 - {caption} "
-                             f"(цена {r['metrics']['price']:,.4f})")
-                  for s in r["signals"]:
-                      out.append(f"  {ARROW[s.verdict]} {s.tag}: {s.reason}")
-              return "\n".join(out)
-
-
           def to_plain(text):
-              return html.unescape(re.sub(r"<[^>]+>", "", text))
+              out, skip = [], False
+              for ch in text:
+                  if ch == "<":
+                      skip = True
+                  elif ch == ">":
+                      skip = False
+                  elif not skip:
+                      out.append(ch)
+              return html.unescape("".join(out))
 
 
-          def send_telegram(token, chat_id, text):
-              url = f"https://api.telegram.org/bot{token}/sendMessage"
-              reply = http_json(url, payload={"chat_id": chat_id, "text": text, "parse_mode": "HTML"})
+          def send_telegram(token, chat_id, text, buttons=None):
+              payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+              if buttons:
+                  payload["reply_markup"] = {"inline_keyboard": [buttons[i:i + 3] for i in range(0, len(buttons), 3)]}
+              reply = http_json(f"https://api.telegram.org/bot{token}/sendMessage", payload=payload)
               if not reply.get("ok"):
                   raise RuntimeError(f"Telegram: {reply.get('description', 'ошибка')}")
 
 
-          # ---------------------------------------------------------------- ЗАПУСК
+          # ------------------------------------------------------------------ ЗАПУСК
           def main():
               for stream in (sys.stdout, sys.stderr):
                   try:
@@ -422,44 +538,57 @@ jobs:
                       pass
               token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
               chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              cg_key = os.environ.get("COINGECKO_API_KEY", "").strip()
+              secrets = (token, chat_id, cg_key)
 
-              results, errors = [], []
-              for i, (label, inst_id) in enumerate(COINS):
+              try:
+                  universe, source = get_universe(cg_key)
+                  bar = detect_bar()
+              except Exception as exc:
+                  print(f"Не удалось получить список монет: {scrub(str(exc), *secrets)}")
+                  return 1
+              print(f"Монет в списке: {len(universe)} ({source}), бар {bar}")
+
+              all_feats, all_closes, info, errors = {}, {}, {}, []
+              for i, coin in enumerate(universe):
                   if i:
                       time.sleep(PAUSE_SEC)
                   try:
-                      candles = fetch_daily(inst_id)
-                      if len(candles) < MIN_CANDLES:
+                      candles = fetch_history(coin["inst"], bar)
+                      if len(candles) < MIN_HISTORY:
                           raise RuntimeError(f"мало истории ({len(candles)} дн.)")
-                      results.append(analyze(label, candles))
-                      print(f"✓ {label}")
+                      all_feats[coin["symbol"]], all_closes[coin["symbol"]] = build_features(candles)
+                      info[coin["symbol"]] = coin
                   except Exception as exc:
-                      message = scrub(str(exc), token, chat_id)
-                      errors.append((label, message))
-                      print(f"✗ {label}: {message}")
+                      errors.append(coin["symbol"])
+                      print(f"x {coin['symbol']}: {scrub(str(exc), *secrets)}")
+              print(f"Загружено: {len(all_feats)}, ошибок: {len(errors)}")
 
-              if results:
-                  print()
-                  print(format_details(results))
-                  print()
-              messages = format_messages(results, errors)
-              for text in messages:
-                  print(to_plain(text))
-                  print()
-
-              if not results:
-                  print("Не удалось получить данные ни по одной монете.")
+              last_day = max((max(f) for f in all_feats.values() if f), default=None)
+              live = {c: f[last_day] for c, f in all_feats.items() if last_day in f}
+              ev = evaluate_universe(live) if last_day else None
+              if not ev:
+                  print("Не хватает данных для анализа (меньше 10 ликвидных монет).")
                   return 1
+              state, btc_above = market_state(ev, live.get("BTC"))
+              ctx = {"ev": ev, "info": info, "last_day": last_day, "source": source, "state": state,
+                     "btc_above": btc_above, "picks": select_candidates(ev), "errors": errors,
+                     "bt": run_backtest(all_feats, all_closes)}
+              messages, buttons = build_messages(ctx)
+              for text in messages:
+                  print()
+                  print(to_plain(text))
+
               if not (token and chat_id):
-                  print("Секреты TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы - в Telegram не отправляю.")
+                  print("\nСекреты TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы - в Telegram не отправляю.")
                   return 0
               try:
-                  for text in messages:
-                      send_telegram(token, chat_id, text)
+                  for i, text in enumerate(messages):
+                      send_telegram(token, chat_id, text, buttons if i == 0 else None)
               except Exception as exc:
-                  print(f"Не удалось отправить в Telegram: {scrub(str(exc), token, chat_id)}")
+                  print(f"\nНе удалось отправить в Telegram: {scrub(str(exc), *secrets)}")
                   return 2
-              print("Отправлено в Telegram.")
+              print("\nОтправлено в Telegram.")
               return 0
 
 
